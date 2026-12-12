@@ -798,3 +798,104 @@ test('タグを自動で整える：店シナ → 読み物 → 人数 → 人�
   assert.deepEqual(arrangeTags(list, ['後で遊ぶ', 'プレイ中', 'クリア', 'お気に入り']),
     ['後で遊ぶ', 'お気に入り', '店シナ', '読み物', '1人用', '3人以上', '6人専用', '短編', '長編', '戦闘あり', 'Lv1以上', 'Lv3以上', 'Lv5以下', '100KB祭り', 'ギャグ']);
 });
+
+// ------------------------------------------------------------ DL一覧の差分同期
+import { parseSyncFile, planSync, applySync } from '../src/core/sync.js';
+
+const syncFile = (entries, extra = {}) => parseSyncFile({ format: 1, kind: 'cw-catalog/personal', name: 'マイカタログ', entries, ...extra });
+const ownEntries = (entries) => parseCatalog({ format: 1, entries }).entries;
+
+test('同期：追加・変更・ファイル側に無い作品・変わらない作品', () => {
+  const existing = ownEntries([
+    ent('p00001', '森の作品', { version: '1.0' }),
+    ent('p00002', '海の作品', { version: '1.0', tags: ['短編'] }),
+    ent('p00003', '山の作品'),
+  ]);
+  const file = syncFile([
+    ent('p00001', '森の作品', { version: '1.0' }),
+    ent('p00002', '海の作品', { version: '2.0', tags: ['短編', 'おすすめ'], downloads: [{ url: 'https://a.example/dl', status: 'active' }] }),
+    ent('p00009', '空の作品'),
+  ]);
+  const plan = planSync(existing, file);
+  assert.equal(plan.unchanged, 1);
+  assert.deepEqual(plan.added.map((e) => e.name), ['空の作品']);
+  assert.equal(plan.changed.length, 1);
+  assert.deepEqual(plan.changed[0].fields, ['版', '配布元', 'タグ']);
+  assert.deepEqual(plan.missing.map((e) => e.name), ['山の作品']);
+  assert.equal(plan.unmatched.length, 0);
+  // 既定ではファイル側に無い作品を残し、追加分はファイル側のidのまま入る
+  const kept = applySync(existing, plan);
+  assert.deepEqual(kept.map((e) => `${e.id}:${e.name}`), ['p00001:森の作品', 'p00002:海の作品', 'p00003:山の作品', 'p00009:空の作品']);
+  assert.equal(kept[1].version, '2.0');
+  // 削除を選んだときだけ消える
+  const deleted = applySync(existing, plan, { deleteMissing: true });
+  assert.deepEqual(deleted.map((e) => e.name), ['森の作品', '海の作品', '空の作品']);
+});
+
+test('同期：idが無くても名前＋作者で照合し、既存のidを保持する', () => {
+  const existing = ownEntries([ent('p00005', '森の作品', { version: '1.0' })]);
+  const file = syncFile([{ name: '森の　作品', author: '見本作者', version: '1.1', format: 'classic', downloads: [] }]);
+  const plan = planSync(existing, file);
+  assert.equal(plan.changed.length, 1);
+  assert.deepEqual(plan.changed[0].fields, ['名前', '版']);
+  const out = applySync(existing, plan);
+  assert.equal(out[0].id, 'p00005');
+  assert.equal(out[0].version, '1.1');
+});
+
+test('同期：照合できない作品（名前が空・idと名前の食い違い・idの重複）', () => {
+  const existing = ownEntries([ent('p00001', '森の作品'), ent('p00002', '海の作品')]);
+  const file = syncFile([
+    { name: '　', author: '見本作者', format: 'classic', downloads: [] }, // 名前が空白でidも無い
+    ent('p00001', '海の作品'), // idは森、名前＋作者は海
+    ent('p00004', '空の作品'),
+    ent('p00004', '別の作品'),
+  ]);
+  const plan = planSync(existing, file);
+  assert.deepEqual(plan.added.map((e) => e.name), ['空の作品']);
+  assert.equal(plan.unmatched.length, 3);
+  assert.match(plan.unmatched[0].reason, /名前が空/);
+  assert.match(plan.unmatched[1].reason, /どちらか決められません/);
+  assert.match(plan.unmatched[2].reason, /重複/);
+});
+
+test('同期：DLキーはファイル側から取り込まず、既存のものをURL一致で引き継ぐ', () => {
+  const existing = ownEntries([
+    ent('p00001', '森の作品', { downloads: [{ url: 'https://a.example/dl', status: 'active', dlkey: 'KEY-OWN' }] }),
+  ]);
+  const file = syncFile([
+    ent('p00001', '森の作品', { version: '2.0', downloads: [{ url: 'https://a.example/dl', status: 'active', dlkey: 'KEY-FROM-FILE' }] }),
+    ent('p00002', '海の作品', { downloads: [{ url: 'https://b.example/dl', status: 'active', dlkey: 'KEY-NEW' }] }),
+  ]);
+  const plan = planSync(existing, file);
+  assert.deepEqual(plan.changed[0].fields, ['版'], 'DLキーの違いだけでは変更にしない');
+  const out = applySync(existing, plan);
+  assert.equal(out[0].downloads[0].dlkey, 'KEY-OWN');
+  assert.equal(out[1].downloads[0].dlkey, undefined);
+});
+
+test('同期：追加分のid衝突・欠落は採番する', () => {
+  const existing = ownEntries([ent('p00001', '森の作品'), ent('p00002', '海の作品')]);
+  const file = syncFile([
+    ent('p00001', '森の作品'),
+    ent('p00002', '山の作品', { author: '別の作者' }), // idは海の作品と衝突するが名前＋作者は当たらない → idで照合され変更になる
+    { name: '空の作品', author: '見本作者', format: 'classic', downloads: [] },
+  ]);
+  const plan = planSync(existing, file);
+  assert.equal(plan.changed.length, 1, 'idが一致すれば、名前が違っても変更として扱う');
+  assert.deepEqual(plan.added.map((e) => e.name), ['空の作品']);
+  const out = applySync(existing, plan);
+  assert.equal(out.find((e) => e.name === '空の作品').id, 'p00003');
+  // 共用カタログ形式のid（e…）の追加分は、個人用のidに採番し直す
+  const plan2 = planSync(existing, syncFile([ent('e00001', '川の作品', { author: '別の作者' })]));
+  const out2 = applySync(existing, plan2);
+  assert.equal(out2.find((e) => e.name === '川の作品').id, 'p00003');
+  assert.equal(new Set(out2.map((e) => e.id)).size, out2.length, 'idが重複しない');
+});
+
+test('同期：形式が違うファイルはエラーにする', () => {
+  assert.throws(() => parseSyncFile(null), /形式が正しくありません/);
+  assert.throws(() => parseSyncFile({ format: 2, kind: 'cw-catalog/personal', entries: [] }), /知らない形式/);
+  assert.throws(() => parseSyncFile({ format: 1, kind: 'cw-catalog-tool/records', entries: [] }), /DL一覧ではありません/);
+  assert.throws(() => parseSyncFile({ format: 1, kind: 'cw-catalog/personal' }), /entries がありません/);
+});
