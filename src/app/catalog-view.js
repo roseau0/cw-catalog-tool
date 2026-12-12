@@ -3,12 +3,14 @@
 import { ownPicker } from './ownpick.js';
 import { ENGINE_KINDS } from '../core/catalog.js';
 import { chooseDownloads, statusOf, ageRoleOf, introKind, INTRO_LABEL, workKey, KIND_LABEL } from '../core/catalogs.js';
+import { parseSyncFile, planSync } from '../core/sync.js';
 import { decodeHtml, parseOgp } from '../core/weblink.js';
 import { urlAdvice, inAppSite } from '../core/urls.js';
 import { S, render, busy, busyText, rerenderList, confirmBox, goTab } from './state.js';
 import { h, toast, modal, fmtDate, formatBadge } from './ui.js';
 import {
   addShared, importList, createOwn, removeSource, setEnabled, setHidden, setHiddenMany, refreshSource, saveSources, exportSource,
+  backupSource, syncOwnCatalog,
   saveOwnEntry, ownSources, sourceById, setDefaultUrl, defaultUrlOf, setCatPrefs, refreshStates,
   foldersOf, createFolder, renameFolder, deleteFolder, moveFolder, putInFolder, takeOutOfFolder, labelsOf, importLabels,
   isMutedWork, muteWorkAuthor, unmuteWork, removeMuted, mutedLabel, workSites, sharedTagsOf, canPullSharedTags, pullSharedTags,
@@ -511,6 +513,19 @@ async function addCatalogDialog() {
         await after(async () => importList({ json: JSON.parse(await f.text()), fileName: f.name }), (src) => `「${src.name}」を個人用カタログとして読み込みました（${src.count}件）`);
       },
     });
+    const syncFileIn = h('input', {
+      type: 'file', accept: '.json,application/json', hidden: true, id: 'sync-file',
+      onchange: async (ev) => {
+        const f = ev.target.files[0];
+        if (!f) return;
+        let file;
+        try { file = parseSyncFile(JSON.parse(await f.text())); }
+        catch (e) { toast(`同期できません：${e.message}`, { bad: true }); return; }
+        if (!ownSources().length) { toast('同期先の個人用カタログ（自分で作成したもの）がありません。先に作ってください', { bad: true }); return; }
+        close(true);
+        syncDialog(file, f.name);
+      },
+    });
     const choice = (title, desc, ...body) => h('div', { class: 'add-choice' }, h('b', {}, title), h('div', { class: 'small muted' }, desc), h('div', { class: 'row' }, ...body));
     const go = (fn, msg) => { close(true); after(fn, msg); };
     return h('div', { class: 'stack' },
@@ -529,6 +544,8 @@ async function addCatalogDialog() {
           if (!/^https?:\/\//.test(u)) { toast('https:// から始まるURLを入れてください', { bad: true }); return; }
           go(() => importList({ url: u }), (src) => `「${src.name}」を読み込みました（${src.count}件）`);
         } }, 'URLから読み込む')),
+      choice('DL一覧を既存の個人用カタログへ同期する', '書き出したDL一覧（.json）の内容に、既存の個人用カタログを合わせます。差分を見てから適用できます。',
+        h('button', { class: 'btn', onclick: () => syncFileIn.click() }, 'ファイルを選ぶ'), syncFileIn),
       choice('個人用カタログを新しく作る', '自分で作品を登録していくカタログです。',
         ownName, h('button', { class: 'btn', onclick: () => {
           const name = ownName.value.trim().slice(0, 60);
@@ -540,6 +557,54 @@ async function addCatalogDialog() {
       h('div', { class: 'row', style: 'justify-content:flex-end' }, h('button', { class: 'btn', onclick: () => close(false) }, '閉じる')));
   });
   return done;
+}
+
+/** DL一覧を既存の個人用カタログへ同期する：同期先を選んで差分を見て、適用する */
+async function syncDialog(file, fileName) {
+  const owns = ownSources();
+  let target = owns.find((s) => s.name === file.name) || owns[0];
+  const delBox = h('input', { type: 'checkbox', 'aria-label': 'ファイル側に無い作品を削除する' });
+  const preview = h('div', { class: 'stack' });
+  const SHOW = 20;
+  const section = (title, list, line) => list.length ? h('div', { class: 'stack' },
+    h('b', {}, `${title}（${list.length}件）`),
+    h('ul', { class: 'dl small', style: 'margin:0' },
+      list.slice(0, SHOW).map((x) => h('li', {}, line(x))),
+      list.length > SHOW ? h('li', { class: 'muted' }, `ほか${list.length - SHOW}件`) : null)) : null;
+  const draw = () => {
+    const plan = planSync(S.catalogs.get(target.id)?.entries || [], file);
+    preview.replaceChildren(
+      h('p', { class: 'small muted', style: 'margin:0' },
+        `追加 ${plan.added.length}件・変更 ${plan.changed.length}件・ファイル側に無い作品 ${plan.missing.length}件・照合できなかった作品 ${plan.unmatched.length}件・変わらない作品 ${plan.unchanged}件`),
+      section('追加される作品', plan.added, (e) => `「${e.name}」${e.author ? `（${e.author}）` : ''}`),
+      section('内容が変わる作品', plan.changed, (c) => `「${c.incoming.name}」${c.incoming.author ? `（${c.incoming.author}）` : ''}：${c.fields.join('・')}`),
+      section('ファイル側に無い作品（既定では残します）', plan.missing, (e) => `「${e.name}」${e.author ? `（${e.author}）` : ''}`),
+      section('照合できなかった作品（取り込みません）', plan.unmatched, (e) => `「${e.name || '（名前なし）'}」${e.author ? `（${e.author}）` : ''}：${e.reason}`),
+    );
+  };
+  draw();
+  const go = await modal((close) => h('div', { class: 'stack' },
+    h('h2', {}, '既存の個人用カタログへ同期'),
+    h('p', { class: 'small muted', style: 'margin:0' }, `ファイル：${fileName}${file.name ? `（カタログ名「${file.name}」）` : ''}。適用するまで、カタログは書き換わりません。`),
+    h('label', { class: 'field' }, '同期先の個人用カタログ',
+      h('select', {
+        'aria-label': '同期先の個人用カタログ',
+        onchange: (ev) => { target = owns.find((s) => s.id === ev.target.value) || target; draw(); },
+      }, owns.map((s) => h('option', { value: s.id, selected: s.id === target.id ? 'selected' : null }, `${s.name}（${s.count || 0}件）`)))),
+    preview,
+    h('label', { class: 'check' }, delBox, 'ファイル側に無い作品を削除する（チェックしなければ残します）'),
+    h('p', { class: 'small muted', style: 'margin:0' }, '適用前に、今の同期先カタログのバックアップ（候補から外した作品・R18も含む全件。DLキーは含みません）を保存します。'),
+    h('div', { class: 'row', style: 'justify-content:flex-end' },
+      h('button', { class: 'btn', onclick: () => close(false) }, 'やめる'),
+      h('button', { class: 'btn primary', onclick: () => close(true) }, 'バックアップを保存して適用する'))));
+  if (!go) return;
+  const safe = target.name.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60) || 'dl-list';
+  const backup = backupSource(target);
+  if ((await S.platform.saveFile(`${safe}-backup-${new Date().toISOString().slice(0, 10)}.json`, new TextEncoder().encode(JSON.stringify(backup, null, 2)))) === false) {
+    toast('バックアップを保存しなかったので、同期をやめました'); return;
+  }
+  await after(() => syncOwnCatalog(target, file, { deleteMissing: delBox.checked }),
+    (plan) => `「${target.name}」へ同期しました（追加 ${plan.added.length}件・変更 ${plan.changed.length}件${delBox.checked ? `・削除 ${plan.missing.length}件` : ''}）`);
 }
 
 /** 「作品を個人用カタログに登録するとき」「デフォルトのDL先が使えないとき」の設定（設定タブに出す） */

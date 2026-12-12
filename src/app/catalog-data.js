@@ -5,6 +5,7 @@
 
 import { parseCatalog } from '../core/catalog.js';
 import { combine, workKey, nextPersonalId, exportPersonal, matchWork, mirrorsOf } from '../core/catalogs.js';
+import { planSync, applySync } from '../core/sync.js';
 import { sha256Hex } from '../core/archive.js';
 import { updateState, compareVersions, normalizeName } from '../core/catalog.js';
 import { extractFileList, findNewest } from '../core/filelist.js';
@@ -433,6 +434,34 @@ export function exportSource(src, { labels = null, includeR18 = false } = {}) {
     return { ...rest, downloads: dl, ...(names.length ? { labels: names } : {}) };
   });
   return out;
+}
+
+/**
+ * 同期の前に保存するバックアップ（DL一覧JSON）。
+ * 書き出しと違い、候補から外した作品・R18も含めて全件入れる。
+ * DLキーだけは、書き出しと同じく決して入れない。
+ */
+export function backupSource(src) {
+  const cat = S.catalogs.get(src.id);
+  const out = exportPersonal(src.name, cat.entries, { tool: `CWカタログ ${APP_VERSION}` });
+  out.authors = cat.authors || {};
+  out.entries = out.entries.map((e) => ({ ...e, downloads: e.downloads.map(({ dlkey, ...rest }) => rest) }));
+  return out;
+}
+
+/**
+ * DL一覧ファイル（parseSyncFile で整えたもの）を、既存の個人用カタログへ差分同期する。
+ * 作者情報（authors）は、ファイル側にあるものを優先して既存に合わせる。
+ * @returns {Promise<ReturnType<typeof planSync>>} 適用した差分
+ */
+export async function syncOwnCatalog(src, file, { deleteMissing = false } = {}) {
+  const cat = S.catalogs.get(src.id);
+  const plan = planSync(cat.entries, file);
+  const entries = applySync(cat.entries, plan, { deleteMissing });
+  await putCatalog(src, { format: 1, authors: { ...(cat.authors || {}), ...file.authors }, entries });
+  await saveSources();
+  rebuild();
+  return plan;
 }
 
 /** カタログに付いている分類名の一覧（名前と件数） */
