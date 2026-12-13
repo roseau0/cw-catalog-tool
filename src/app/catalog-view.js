@@ -573,14 +573,14 @@ async function syncDialog(file, fileName) {
       list.length > SHOW ? h('li', { class: 'muted' }, `ほか${list.length - SHOW}件`) : null)) : null;
   const draw = () => {
     const plan = planSync(S.catalogs.get(target.id)?.entries || [], file);
-    preview.replaceChildren(
+    preview.replaceChildren(...[
       h('p', { class: 'small muted', style: 'margin:0' },
         `追加 ${plan.added.length}件・変更 ${plan.changed.length}件・ファイル側に無い作品 ${plan.missing.length}件・照合できなかった作品 ${plan.unmatched.length}件・変わらない作品 ${plan.unchanged}件`),
       section('追加される作品', plan.added, (e) => `「${e.name}」${e.author ? `（${e.author}）` : ''}`),
       section('内容が変わる作品', plan.changed, (c) => `「${c.incoming.name}」${c.incoming.author ? `（${c.incoming.author}）` : ''}：${c.fields.join('・')}`),
       section('ファイル側に無い作品（既定では残します）', plan.missing, (e) => `「${e.name}」${e.author ? `（${e.author}）` : ''}`),
       section('照合できなかった作品（取り込みません）', plan.unmatched, (e) => `「${e.name || '（名前なし）'}」${e.author ? `（${e.author}）` : ''}：${e.reason}`),
-    );
+    ].filter(Boolean));
   };
   draw();
   const go = await modal((close) => h('div', { class: 'stack' },
